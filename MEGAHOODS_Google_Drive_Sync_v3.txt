@@ -24,6 +24,7 @@
  **************************************************************/
 
 var SECRET = 'CHANGE-ME-123';          // <- your private key, same as in the app
+var REQUIRE_KEY = false;               // false = anyone with the URL can sync (no passkey needed)
 var SHEET_ID = '15LN5v_e7Vze5WNRJwzpyJ6h5_WsBCTfZTg8v4DxGq3o';        // <- your Google Sheet
 var ROOT_FOLDER_ID = '14ruARN7tmnCJzJhFkDj_kcELUeax0VOg';             // <- your Drive folder
 var CUST_ROOT = 'Customer Folder';
@@ -32,7 +33,7 @@ var CUST_ROOT = 'Customer Folder';
 function doPost(e){
   try{
     var body = JSON.parse(e.postData.contents || '{}');
-    if(body.key !== SECRET) return out({ok:false, error:'Wrong key'});
+    if(REQUIRE_KEY && body.key !== SECRET) return out({ok:false, error:'Wrong key'});
     var a = body.action, p = body.payload || {};
     if(a==='ping')          return out(ping());
     if(a==='quote')         return out(saveQuote(p));
@@ -44,7 +45,13 @@ function doPost(e){
     if(a==='payment')       return out(savePayment(p));
     if(a==='payment_delete')return out(delPayment(p));
     if(a==='passkey')       return out(savePasskey(p));
+    if(a==='setting')       return out(saveSetting(p));
     if(a==='folder')        return out(saveFolder(p));
+    if(a==='file_get')      return out(getFile(p));
+    if(a==='lead')          return out(saveLead(p));
+    if(a==='lead_delete')   return out(delLead(p));
+    if(a==='read_sheet')    return out(readSheet(p));
+    if(a==='siteop')        return out(saveSiteOp(p));
     return out({ok:false, error:'Unknown action: '+a});
   }catch(err){
     return out({ok:false, error:String(err)});
@@ -177,6 +184,45 @@ function saveDrawing(p){
   return { ok:true, folder:df.getUrl() };
 }
 
+/* ---- file retrieval: send a stored file back to the app ---- */
+function findChild(parent, name){          // like childFolder but NEVER creates
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+function findFileDeep(folder, names, depth){
+  if(!folder || depth>4) return null;
+  for(var i=0;i<names.length;i++){
+    var it = folder.getFilesByName(names[i]);
+    if(it.hasNext()) return it.next();
+  }
+  var subs = folder.getFolders();
+  while(subs.hasNext()){
+    var hit = findFileDeep(subs.next(), names, depth+1);
+    if(hit) return hit;
+  }
+  return null;
+}
+function getFile(p){
+  var cust = findChild(rootFolder(), CUST_ROOT);
+  if(!cust) return { ok:false, error:'No "'+CUST_ROOT+'" in the Drive root yet' };
+  var folder = findChild(cust, p.company||'');
+  if(!folder) return { ok:false, error:'No Drive folder for "'+(p.company||'')+'"' };
+  var names = [];
+  if(p.tag) names.push(p.tag+' - '+(p.name||''));
+  names.push(p.name||'');
+  // quick path: the exact subfolder this kind of file is saved into
+  var quick = [];
+  if(p.cat){ var dr = findChild(folder,'Drawings'); if(dr){ var cf = findChild(dr, CAT_LABEL[p.cat]||'Other'); if(cf) quick.push(cf); } }
+  if(p.sub){ var sf = findChild(folder, p.sub); if(sf) quick.push(sf); }
+  var file = null;
+  for(var qi=0; qi<quick.length && !file; qi++) file = findFileDeep(quick[qi], names, 0);
+  if(!file) file = findFileDeep(folder, names, 0);   // fallback: search the whole customer folder
+  if(!file) return { ok:false, error:'Not found in Drive: '+(p.name||'') };
+  var b64 = Utilities.base64Encode(file.getBlob().getBytes());
+  return { ok:true, name:file.getName(),
+           data:'data:'+(file.getMimeType()||'application/octet-stream')+';base64,'+b64 };
+}
+
 var PHEAD = ['When','Company','Quote / ref','Visit photos','Installation photos','Documents'];
 function logPhotos(company, ref, vp, ip, dc){
   var q = registerSheet('Photos log', PHEAD);
@@ -202,7 +248,76 @@ function pullAll(){
   for(var i=1;i<vals.length;i++){
     try{ outT.push(JSON.parse(vals[i][16])); }catch(e){}
   }
-  return { ok:true, records:outR, tickets:outT, settings:readSettings(), folders:outF, payments:readPayments() };
+  return { ok:true, records:outR, tickets:outT, settings:readSettings(), folders:outF, payments:readPayments(), leads:readLeads(), siteops:readSiteOps() };
+}
+
+/* ---------------- leads pipeline (CRM) ---------------- */
+var LHEAD = ['Lead ID','Company','Contact','Phone','Email','Location','Source','Stage','Chance %','Band',
+             'Expected Value','Weighted Value','Next Follow-up','Sales Engineer','Quote Ref','Product','Notes','Created','Updated'];
+function saveLead(p){
+  var q = registerSheet('Leads', LHEAD);
+  var row = [p.id, p.company||'', p.contact||'', p.phone||'', p.email||'', p.city||'', p.source||'', p.stage||'New',
+             Number(p.chance||0), p.band||'', Number(p.value||0), Number(p.weighted||0), p.followUp||'',
+             p.engineer||'', p.quoteRef||'', p.product||'', p.notes||'', p.createdAt||'', p.updated||new Date().toISOString()];
+  upsert(q.sh, row, function(r){ return r[0]===p.id; });
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function delLead(p){
+  var q = registerSheet('Leads', LHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--) if(vals[i][0]===p.id) q.sh.deleteRow(i+1);
+  return { ok:true };
+}
+function readLeads(){
+  var q = registerSheet('Leads', LHEAD);
+  var vals = q.sh.getDataRange().getValues(), out = [];
+  for(var i=1;i<vals.length;i++){
+    if(!vals[i][0]) continue;
+    out.push({ id:vals[i][0], company:vals[i][1], contact:vals[i][2], phone:String(vals[i][3]||''), email:vals[i][4],
+               city:vals[i][5], source:vals[i][6], stage:vals[i][7], chance:Number(vals[i][8]||0), band:vals[i][9],
+               value:Number(vals[i][10]||0), weighted:Number(vals[i][11]||0), followUp:String(vals[i][12]||'').slice(0,10),
+               engineer:vals[i][13], quoteRef:vals[i][14], product:vals[i][15], notes:vals[i][16],
+               createdAt:String(vals[i][17]||'').slice(0,10), updated:String(vals[i][18]||'') });
+  }
+  return out;
+}
+
+/* ---------------- Site Ops (tools / dispatch / timeline / ducting list / install report) ---------------- */
+var SOHEAD = ['Quote ID','Quote No','Customer','Section','Summary','Data','Updated'];
+function saveSiteOp(p){
+  var q = registerSheet('Site Ops', SOHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--)
+    if(String(vals[i][0])===String(p.qid) && String(vals[i][3])===String(p.section)) q.sh.deleteRow(i+1);
+  q.sh.appendRow([String(p.qid||''), p.quoteNo||'', p.company||'', p.section||'', p.summary||'', p.data||'', new Date().toISOString()]);
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function readSiteOps(){
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sh = ss.getSheetByName('Site Ops');
+  if(!sh) return [];
+  var vals = sh.getDataRange().getValues(), out = [];
+  for(var i=1;i<vals.length;i++){
+    if(!vals[i][0]) continue;
+    out.push({ qid:String(vals[i][0]), quoteNo:String(vals[i][1]||''), company:String(vals[i][2]||''),
+               section:String(vals[i][3]||''), data:String(vals[i][5]||''), updated:String(vals[i][6]||'') });
+  }
+  return out;
+}
+
+/* ---------------- read any response sheet (Google Forms etc.) ---------------- */
+function readSheet(p){
+  try{
+    var ss = p.sheetId ? SpreadsheetApp.openById(String(p.sheetId).trim()) : SpreadsheetApp.openById(SHEET_ID);
+    var sh = p.tab ? ss.getSheetByName(p.tab) : ss.getSheets()[0];
+    if(!sh) return { ok:false, error:'Tab not found: '+p.tab };
+    var vals = sh.getDataRange().getValues();
+    if(!vals.length) return { ok:true, sheetName:sh.getName(), headers:[], rows:[] };
+    var rows = vals.slice(1, 1001).map(function(r){ return r.map(function(c){ return (c instanceof Date) ? c.toString() : c; }); });
+    return { ok:true, sheetName:sh.getName(), headers:vals[0], rows:rows, total:vals.length-1 };
+  }catch(err){
+    return { ok:false, error:String(err) };
+  }
 }
 
 function saveFolder(f){
@@ -218,11 +333,17 @@ function savePasskey(p){
          function(r){ return r[0]==='passkey'; });
   return { ok:true };
 }
+function saveSetting(p){
+  var q = registerSheet('Settings', SHEAD);
+  upsert(q.sh, [p.k||'', p.v||'', p.tag||'', new Date()], function(r){ return r[0]===p.k; });
+  return { ok:true };
+}
 function readSettings(){
   var q = registerSheet('Settings', SHEAD);
   var vals = q.sh.getDataRange().getValues();
-  var s = {};
+  var s = { all:{} };
   for(var i=1;i<vals.length;i++){
+    s.all[String(vals[i][0])] = String(vals[i][1]);
     if(vals[i][0]==='passkey') s.passkey = { hash:vals[i][1], on:vals[i][2]!=='off', updated:String(vals[i][3]||'') };
   }
   return s;

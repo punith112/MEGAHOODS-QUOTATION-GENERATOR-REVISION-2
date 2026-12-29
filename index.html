@@ -834,14 +834,27 @@ const DOC_TAGS = ['Site photo','Measurement sheet','Layout / drawing','Purchase 
 const uid = () => Math.random().toString(36).slice(2,9);
 
 /* Unique quotation number: MEGA/QT/DDMM/YYYY/NN — NN is the serial for that day */
+let CLOUD_QUOTE_NOS = new Set();   // numbers already issued on OTHER devices (learned via sync) — stops same-day quote-number collisions
+function quoteNoUsed(qn){
+  return (typeof RECORDS!=='undefined'?RECORDS:[]).some(r=>r.meta.quoteNo===qn)
+      || (typeof CLOUD_QUOTE_NOS!=='undefined'?CLOUD_QUOTE_NOS:new Set()).has(qn);
+}
 function nextQuoteNo(){
   const t = new Date();
   const dd = String(t.getDate()).padStart(2,'0'), mm = String(t.getMonth()+1).padStart(2,'0');
   const base = `MEGA/QT/${dd}${mm}/${t.getFullYear()}`;
   let n = 1;
-  const used = new Set((typeof RECORDS!=='undefined'?RECORDS:[]).map(r=>r.meta.quoteNo));
-  while(used.has(`${base}/${String(n).padStart(2,'0')}`)) n++;
+  while(quoteNoUsed(`${base}/${String(n).padStart(2,'0')}`)) n++;
   return `${base}/${String(n).padStart(2,'0')}`;
+}
+/* Learn quote numbers already used on other devices. Needs the sync endpoint's read_sheet
+   action; silently no-ops on older endpoints or when offline. */
+async function refreshCloudQuoteNos(){
+  if(!cloudOn()) return;
+  try{
+    const d = await cloudPost('read_sheet', {tab:'Quotations'});
+    (d.rows||[]).forEach(r=>{ if(r && r[1]) CLOUD_QUOTE_NOS.add(String(r[1])); });
+  }catch(e){}
 }
 
 /* ---------- STATE ---------- */
@@ -852,7 +865,7 @@ function blank(){
     meta:{ quoteNo: nextQuoteNo(), rev:0, date:t.toISOString().slice(0,10),
            validity:30, coName:'', coPhone:'', coEmail:'', status:'Draft',
            invNo:'', invDate:'', paid:0, poNo:'' },
-    cust:{ company:'', name:'', phone:'', email:'', site:'', gmaps:'', address:'', gst:'' },
+    cust:{ company:'', name:'', phone:'', email:'', site:'', poref:'', gmaps:'', address:'', gst:'' },
     sch:{ start:'', end:'', commissioned:'' },
     visits:[],
     bldg:{ kitchenFloor:'Ground Floor', blowerPlace:'Terrace', mounting:'MS Stand (fabricated)', notes:'' },
@@ -2795,223 +2808,365 @@ function pastFormHTML(){
 }
 
 /* ---------- GOOGLE APPS SCRIPT — ready to paste, downloads as .gs ---------- */
-const GAS_SOURCE = `/* MEGAHOODS — Google Drive & Sheets sync endpoint
-   ------------------------------------------------------------------
-   SETUP (5 minutes, one time):
-   1. Go to https://script.google.com and create a New project.
-   2. Delete everything in Code.gs and paste this whole file.
-   3. Change the SECRET below to your own word/phrase.
-   4. Deploy → New deployment → type "Web app" →
-      Execute as: Me  ·  Who has access: Anyone  →  Deploy.
-   Sheets created in the register: Quotations, Items, Warranty,
-   Service Tickets, Past Installations, Installations,
-   Record Data & Ticket Data (full records for team sharing —
-   any engineer with this URL + SECRET auto-loads everything).
-   5. Copy the Web app URL into the app (Setup → Google Drive sync)
-      together with the same SECRET, and press "Test connection".
-   ------------------------------------------------------------------ */
-const SECRET = 'megahoods2026';
-const ROOT_NAME = 'MEGAHOODS';
-const SHEET_NAME = 'MEGAHOODS Sales Register';
+const GAS_SOURCE = `/**************************************************************
+ * MEGAHOODS / MEGAVENTS - Google Drive & Sheets sync receiver
+ * ------------------------------------------------------------
+ * SETUP (one time, ~10 minutes):
+ * 1. Go to https://script.google.com  ->  New project
+ * 2. Delete the default code, paste THIS ENTIRE file, Save
+ * 3. Change SECRET below to your own private word/phrase
+ * 4. Deploy -> New deployment -> type "Web app"
+ *      Execute as        : Me
+ *      Who has access    : Anyone
+ *    (authorise with your Google account when asked)
+ * 5. Copy the Web app URL (.../exec)
+ * 6. In the MEGAHOODS app: Setup -> Google Drive sync
+ *      paste the URL + the same SECRET -> Test connection
+ * 7. Turn "Auto sync" ON if you want save-and-forget syncing
+ *
+ * WHERE THE DATA GOES (your EXISTING Drive folder & Sheet - nothing new
+ * is created at the top level):
+ *   [Folder] ROOT_FOLDER_ID  ->  your existing Drive folder
+ *       [Folder] Customer Folder/<Customer>/  (quotation .html + .json, Site visits/,
+ *           Installation photos/, Service photos/, Drawings/, Documents/)
+ *   [Sheet] SHEET_ID  ->  your existing Google Sheet
+ *       (tabs: Quotations, Tickets, Photos log, Settings, Payments)
+ **************************************************************/
 
-function doGet() {
-  return out({ ok: true, msg: 'MEGAHOODS sync endpoint is running. POST from the app to sync.' });
+var SECRET = 'CHANGE-ME-123';          // <- your private key, same as in the app
+var REQUIRE_KEY = false;               // false = anyone with the URL can sync (no passkey needed)
+var SHEET_ID = '15LN5v_e7Vze5WNRJwzpyJ6h5_WsBCTfZTg8v4DxGq3o';        // <- your Google Sheet
+var ROOT_FOLDER_ID = '14ruARN7tmnCJzJhFkDj_kcELUeax0VOg';             // <- your Drive folder
+var CUST_ROOT = 'Customer Folder';
+
+/* ---------------- entry points ---------------- */
+function doPost(e){
+  try{
+    var body = JSON.parse(e.postData.contents || '{}');
+    if(REQUIRE_KEY && body.key !== SECRET) return out({ok:false, error:'Wrong key'});
+    var a = body.action, p = body.payload || {};
+    if(a==='ping')          return out(ping());
+    if(a==='quote')         return out(saveQuote(p));
+    if(a==='ticket')        return out(saveTicket(p));
+    if(a==='ticket_delete') return out(delTicket(p));
+    if(a==='photos')        return out(savePhotos(p));
+    if(a==='drawing')       return out(saveDrawing(p));
+    if(a==='pull')          return out(pullAll());
+    if(a==='payment')       return out(savePayment(p));
+    if(a==='payment_delete')return out(delPayment(p));
+    if(a==='passkey')       return out(savePasskey(p));
+    if(a==='setting')       return out(saveSetting(p));
+    if(a==='folder')        return out(saveFolder(p));
+    if(a==='file_get')      return out(getFile(p));
+    if(a==='lead')          return out(saveLead(p));
+    if(a==='lead_delete')   return out(delLead(p));
+    if(a==='read_sheet')    return out(readSheet(p));
+    if(a==='siteop')        return out(saveSiteOp(p));
+    return out({ok:false, error:'Unknown action: '+a});
+  }catch(err){
+    return out({ok:false, error:String(err)});
+  }
+}
+function doGet(){ return out({ok:true, msg:'MEGAHOODS sync receiver is alive'}); }
+function out(o){ return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+
+/* ---------------- drive / sheet helpers ---------------- */
+function rootFolder(){
+  return DriveApp.getFolderById(ROOT_FOLDER_ID);   // always YOUR existing folder
+}
+function childFolder(parent, name){
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+function custRoot(){ return childFolder(rootFolder(), CUST_ROOT); }
+function companyFolder(name){
+  return childFolder(custRoot(), name || 'Unnamed customer');
+}
+function registerSheet(tab, headers){
+  var ss = SpreadsheetApp.openById(SHEET_ID);      // always YOUR existing sheet
+  var sh = ss.getSheetByName(tab) || ss.insertSheet(tab);
+  if(sh.getLastRow()===0){ sh.appendRow(headers); sh.setFrozenRows(1); sh.getRange(1,1,1,headers.length).setFontWeight('bold'); }
+  return { ss:ss, sh:sh };
+}
+function saveBlob(folder, name, dataUrl){
+  if(!dataUrl || dataUrl.indexOf(',')<0) return null;
+  var parts = dataUrl.split(',');
+  var mime = (parts[0].match(/data:(.*?);/)||[])[1] || 'application/octet-stream';
+  var blob = Utilities.newBlob(Utilities.base64Decode(parts[1]), mime, name);
+  // replace an older file with the same name
+  var old = folder.getFilesByName(name);
+  while(old.hasNext()) old.next().setTrashed(true);
+  return folder.createFile(blob);
 }
 
-function doPost(e) {
-  try {
-    const req = JSON.parse(e.postData.contents);
-    if (req.key !== SECRET) return out({ ok: false, error: 'Wrong secret key' });
-    const p = req.payload || {};
-    if (req.action === 'ping')         return out(ping_());
-    if (req.action === 'quote')        return out(saveQuote_(p));
-    if (req.action === 'pull')         return out(pull_());
-    if (req.action === 'ticket')       return out(saveTicket_(p));
-    if (req.action === 'ticket_delete') return out(deleteTicket_(p));
-    return out({ ok: false, error: 'Unknown action: ' + req.action });
-  } catch (err) {
-    return out({ ok: false, error: String(err && err.message || err) });
+/* ---------------- actions ---------------- */
+function ping(){
+  var q = registerSheet('Quotations', QHEAD);
+  registerSheet('Tickets', THEAD);
+  registerSheet('Photos log', PHEAD);
+  registerSheet('Settings', SHEAD);
+  registerSheet('Payments', PAYHEAD);
+  return { ok:true, sheet:q.ss.getUrl(), root:rootFolder().getUrl() };
+}
+
+var PAYHEAD = ['Payment ID','Quote No','Rev','Company','Project','Date','Amount','Mode','UTR / Ref','Note','Order Value','Updated'];
+function savePayment(p){
+  var q = registerSheet('Payments', PAYHEAD);
+  var row = [p.id, p.quoteNo, p.rev||0, p.company||'', p.project||'', p.date||'', p.amount||0,
+             p.mode||'', p.utr||'', p.note||'', p.grand||0, new Date()];
+  upsert(q.sh, row, function(r){ return r[0]===p.id; });
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function delPayment(p){
+  var q = registerSheet('Payments', PAYHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--) if(vals[i][0]===p.id) q.sh.deleteRow(i+1);
+  return { ok:true };
+}
+function readPayments(){
+  var q = registerSheet('Payments', PAYHEAD);
+  var vals = q.sh.getDataRange().getValues(), out = [];
+  for(var i=1;i<vals.length;i++){
+    out.push({ id:vals[i][0], quoteNo:vals[i][1], rev:Number(vals[i][2]||0), company:vals[i][3], project:vals[i][4],
+               date:vals[i][5], amount:Number(vals[i][6]||0), mode:vals[i][7], utr:vals[i][8], note:vals[i][9],
+               grand:Number(vals[i][10]||0), updated:String(vals[i][11]||'') });
+  }
+  return out;
+}
+
+var QHEAD = ['Date','Quote No','Rev','Company','Contact','Phone','Email','GSTIN','Site','Status',
+             'Coordinator','Net','GST','Total','Start','End','Commissioned','Equipment - blowers',
+             'Equipment - hoods','Equipment - filters','Items','Warranty','Past install','Folder','Updated'];
+function saveQuote(p){
+  var folder = companyFolder(p.company);
+  var fn = (p.quoteNo||'quote').replace(/\//g,'-') + (p.rev?'_REV'+p.rev:'');
+  var f = saveBlob(folder, fn+'.html', 'data:text/html;base64,'+Utilities.base64Encode(p.html||''));
+  if(p.record) saveBlob(folder, fn+'.json', 'data:application/json;base64,'+Utilities.base64Encode(JSON.stringify(p.record)));
+
+  (p.photos||[]).forEach(function(ph){ saveBlob(childFolder(folder,'Site visits'), ph.name, ph.data); });
+  (p.installPhotos||[]).forEach(function(ph){ saveBlob(childFolder(folder,'Installation photos'), ph.name, ph.data); });
+  (p.docs||[]).forEach(function(d){ saveBlob(childFolder(folder,'Documents'), (d.tag?d.tag+' - ':'')+d.name, d.data); });
+
+  var q = registerSheet('Quotations', QHEAD);
+  var warr = (p.warranty||[]).map(function(w){ return w.cat+' '+w.months+'m (till '+w.till+')'; }).join(' | ');
+  var row = [p.date, p.quoteNo, p.rev||0, p.company, p.contact, p.phone, p.email, p.gst, p.site, p.status,
+             p.coordinator, p.net, p.gstAmt, p.total, p.start, p.end, p.commissioned,
+             p.equipBlowers, p.equipHoods, p.equipFilters, (p.items||[]).length, warr,
+             p.past ? ('Yes - '+(p.installDate||'')) : '', folder.getUrl(), new Date()];
+  upsert(q.sh, row, function(r){ return r[1]===p.quoteNo && Number(r[2])===Number(p.rev||0); });
+  logPhotos(p.company, p.quoteNo, (p.photos||[]).length, (p.installPhotos||[]).length, (p.docs||[]).length);
+  return { ok:true, folder:folder.getUrl(), sheet:q.ss.getUrl(), pdf:'' };
+}
+
+var THEAD = ['Ticket','Created','Company','Site','Contact','Phone','Category','Issue','Priority',
+             'Technician','Scheduled','Status','Resolution','Next due','Closed','Photos','Full JSON','Updated'];
+function saveTicket(t){
+  var q = registerSheet('Tickets', THEAD);
+  var folder = companyFolder(t.company);
+  (t.photos||[]).forEach(function(ph){ saveBlob(childFolder(folder,'Service photos'), ph.name, ph.data); });
+  var row = [t.no, t.created, t.company, t.site, t.contact, t.phone, t.cat, t.issue, t.priority,
+             t.tech, t.sched, t.status, t.resolution, t.nextDue, t.closed,
+             t.photoCount||0, JSON.stringify(t.full||t), new Date()];
+  upsert(q.sh, row, function(r){ return r[0]===t.no; });
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function delTicket(p){
+  var q = registerSheet('Tickets', THEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--) if(vals[i][0]===p.no) q.sh.deleteRow(i+1);
+  return { ok:true };
+}
+
+function savePhotos(p){   // installation photos pushed after install
+  var folder = companyFolder(p.company);
+  var sub = p.kind==='installation' ? 'Installation photos' : 'Photos';
+  (p.photos||[]).forEach(function(ph){ saveBlob(childFolder(folder,sub), ph.name, ph.data); });
+  logPhotos(p.company, p.quoteNo, 0, (p.photos||[]).length, 0);
+  return { ok:true, folder:folder.getUrl() };
+}
+
+var CAT_LABEL = { civil:'Civil layout', kitchen:'Kitchen layout', electrical:'Electrical layout',
+                  plumbing:'Plumbing layout', mep:'Other MEP drawings', manufacturing:'Manufacturing drawings' };
+function saveDrawing(p){
+  var folder = companyFolder(p.company);
+  var df = childFolder(childFolder(folder,'Drawings'), CAT_LABEL[p.cat]||'Other');
+  saveBlob(df, p.name, p.data);
+  return { ok:true, folder:df.getUrl() };
+}
+
+/* ---- file retrieval: send a stored file back to the app ---- */
+function findChild(parent, name){          // like childFolder but NEVER creates
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+function findFileDeep(folder, names, depth){
+  if(!folder || depth>4) return null;
+  for(var i=0;i<names.length;i++){
+    var it = folder.getFilesByName(names[i]);
+    if(it.hasNext()) return it.next();
+  }
+  var subs = folder.getFolders();
+  while(subs.hasNext()){
+    var hit = findFileDeep(subs.next(), names, depth+1);
+    if(hit) return hit;
+  }
+  return null;
+}
+function getFile(p){
+  var cust = findChild(rootFolder(), CUST_ROOT);
+  if(!cust) return { ok:false, error:'No "'+CUST_ROOT+'" in the Drive root yet' };
+  var folder = findChild(cust, p.company||'');
+  if(!folder) return { ok:false, error:'No Drive folder for "'+(p.company||'')+'"' };
+  var names = [];
+  if(p.tag) names.push(p.tag+' - '+(p.name||''));
+  names.push(p.name||'');
+  // quick path: the exact subfolder this kind of file is saved into
+  var quick = [];
+  if(p.cat){ var dr = findChild(folder,'Drawings'); if(dr){ var cf = findChild(dr, CAT_LABEL[p.cat]||'Other'); if(cf) quick.push(cf); } }
+  if(p.sub){ var sf = findChild(folder, p.sub); if(sf) quick.push(sf); }
+  var file = null;
+  for(var qi=0; qi<quick.length && !file; qi++) file = findFileDeep(quick[qi], names, 0);
+  if(!file) file = findFileDeep(folder, names, 0);   // fallback: search the whole customer folder
+  if(!file) return { ok:false, error:'Not found in Drive: '+(p.name||'') };
+  var b64 = Utilities.base64Encode(file.getBlob().getBytes());
+  return { ok:true, name:file.getName(),
+           data:'data:'+(file.getMimeType()||'application/octet-stream')+';base64,'+b64 };
+}
+
+var PHEAD = ['When','Company','Quote / ref','Visit photos','Installation photos','Documents'];
+function logPhotos(company, ref, vp, ip, dc){
+  var q = registerSheet('Photos log', PHEAD);
+  q.sh.appendRow([new Date(), company, ref, vp, ip, dc]);
+}
+
+function pullAll(){
+  var outR = [], outT = [], outF = [];
+  var rf = custRoot(), folders = rf.getFolders();
+  while(folders.hasNext()){
+    var fo = folders.next(), files = fo.getFiles();
+    while(files.hasNext()){
+      var fi = files.next();
+      if(/_folder\.json$/i.test(fi.getName())){
+        try{ outF.push(JSON.parse(fi.getBlob().getDataAsString())); }catch(e){}
+      } else if(/\.json$/i.test(fi.getName())){
+        try{ outR.push(JSON.parse(fi.getBlob().getDataAsString())); }catch(e){}
+      }
+    }
+  }
+  var q = registerSheet('Tickets', THEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=1;i<vals.length;i++){
+    try{ outT.push(JSON.parse(vals[i][16])); }catch(e){}
+  }
+  return { ok:true, records:outR, tickets:outT, settings:readSettings(), folders:outF, payments:readPayments(), leads:readLeads(), siteops:readSiteOps() };
+}
+
+/* ---------------- leads pipeline (CRM) ---------------- */
+var LHEAD = ['Lead ID','Company','Contact','Phone','Email','Location','Source','Stage','Chance %','Band',
+             'Expected Value','Weighted Value','Next Follow-up','Sales Engineer','Quote Ref','Product','Notes','Created','Updated'];
+function saveLead(p){
+  var q = registerSheet('Leads', LHEAD);
+  var row = [p.id, p.company||'', p.contact||'', p.phone||'', p.email||'', p.city||'', p.source||'', p.stage||'New',
+             Number(p.chance||0), p.band||'', Number(p.value||0), Number(p.weighted||0), p.followUp||'',
+             p.engineer||'', p.quoteRef||'', p.product||'', p.notes||'', p.createdAt||'', p.updated||new Date().toISOString()];
+  upsert(q.sh, row, function(r){ return r[0]===p.id; });
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function delLead(p){
+  var q = registerSheet('Leads', LHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--) if(vals[i][0]===p.id) q.sh.deleteRow(i+1);
+  return { ok:true };
+}
+function readLeads(){
+  var q = registerSheet('Leads', LHEAD);
+  var vals = q.sh.getDataRange().getValues(), out = [];
+  for(var i=1;i<vals.length;i++){
+    if(!vals[i][0]) continue;
+    out.push({ id:vals[i][0], company:vals[i][1], contact:vals[i][2], phone:String(vals[i][3]||''), email:vals[i][4],
+               city:vals[i][5], source:vals[i][6], stage:vals[i][7], chance:Number(vals[i][8]||0), band:vals[i][9],
+               value:Number(vals[i][10]||0), weighted:Number(vals[i][11]||0), followUp:String(vals[i][12]||'').slice(0,10),
+               engineer:vals[i][13], quoteRef:vals[i][14], product:vals[i][15], notes:vals[i][16],
+               createdAt:String(vals[i][17]||'').slice(0,10), updated:String(vals[i][18]||'') });
+  }
+  return out;
+}
+
+/* ---------------- Site Ops (tools / dispatch / timeline / ducting list / install report) ---------------- */
+var SOHEAD = ['Quote ID','Quote No','Customer','Section','Summary','Data','Updated'];
+function saveSiteOp(p){
+  var q = registerSheet('Site Ops', SOHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  for(var i=vals.length-1;i>=1;i--)
+    if(String(vals[i][0])===String(p.qid) && String(vals[i][3])===String(p.section)) q.sh.deleteRow(i+1);
+  q.sh.appendRow([String(p.qid||''), p.quoteNo||'', p.company||'', p.section||'', p.summary||'', p.data||'', new Date().toISOString()]);
+  return { ok:true, sheet:q.ss.getUrl() };
+}
+function readSiteOps(){
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sh = ss.getSheetByName('Site Ops');
+  if(!sh) return [];
+  var vals = sh.getDataRange().getValues(), out = [];
+  for(var i=1;i<vals.length;i++){
+    if(!vals[i][0]) continue;
+    out.push({ qid:String(vals[i][0]), quoteNo:String(vals[i][1]||''), company:String(vals[i][2]||''),
+               section:String(vals[i][3]||''), data:String(vals[i][5]||''), updated:String(vals[i][6]||'') });
+  }
+  return out;
+}
+
+/* ---------------- read any response sheet (Google Forms etc.) ---------------- */
+function readSheet(p){
+  try{
+    var ss = p.sheetId ? SpreadsheetApp.openById(String(p.sheetId).trim()) : SpreadsheetApp.openById(SHEET_ID);
+    var sh = p.tab ? ss.getSheetByName(p.tab) : ss.getSheets()[0];
+    if(!sh) return { ok:false, error:'Tab not found: '+p.tab };
+    var vals = sh.getDataRange().getValues();
+    if(!vals.length) return { ok:true, sheetName:sh.getName(), headers:[], rows:[] };
+    var rows = vals.slice(1, 1001).map(function(r){ return r.map(function(c){ return (c instanceof Date) ? c.toString() : c; }); });
+    return { ok:true, sheetName:sh.getName(), headers:vals[0], rows:rows, total:vals.length-1 };
+  }catch(err){
+    return { ok:false, error:String(err) };
   }
 }
 
-function out(o) {
-  return ContentService.createTextOutput(JSON.stringify(o))
-    .setMimeType(ContentService.MimeType.JSON);
+function saveFolder(f){
+  var folder = companyFolder(f.company);
+  saveBlob(folder, '_folder.json', 'data:application/json;base64,'+Utilities.base64Encode(JSON.stringify(f)));
+  return { ok:true, folder:folder.getUrl() };
 }
 
-/* ---------- Drive root & sales register ---------- */
-function root_() {
-  const it = DriveApp.getFoldersByName(ROOT_NAME);
-  return it.hasNext() ? it.next() : DriveApp.createFolder(ROOT_NAME);
+var SHEAD = ['Key','Value','Extra','Updated'];
+function savePasskey(p){
+  var q = registerSheet('Settings', SHEAD);
+  upsert(q.sh, ['passkey', p.hash||'', (p.on===false?'off':'on'), p.updated||new Date().toISOString()],
+         function(r){ return r[0]==='passkey'; });
+  return { ok:true };
 }
-function register_() {
-  const it = DriveApp.getFilesByName(SHEET_NAME);
-  let ss;
-  if (it.hasNext()) {
-    ss = SpreadsheetApp.openById(it.next().getId());
-  } else {
-    ss = SpreadsheetApp.create(SHEET_NAME);
-    DriveApp.getFileById(ss.getId()).moveTo(root_());
+function saveSetting(p){
+  var q = registerSheet('Settings', SHEAD);
+  upsert(q.sh, [p.k||'', p.v||'', p.tag||'', new Date()], function(r){ return r[0]===p.k; });
+  return { ok:true };
+}
+function readSettings(){
+  var q = registerSheet('Settings', SHEAD);
+  var vals = q.sh.getDataRange().getValues();
+  var s = { all:{} };
+  for(var i=1;i<vals.length;i++){
+    s.all[String(vals[i][0])] = String(vals[i][1]);
+    if(vals[i][0]==='passkey') s.passkey = { hash:vals[i][1], on:vals[i][2]!=='off', updated:String(vals[i][3]||'') };
   }
-  return ss;
-}
-function sheet_(ss, name, headers) {
-  let sh = ss.getSheetByName(name);
-  if (!sh) {
-    sh = ss.insertSheet(name);
-    sh.appendRow(headers);
-    sh.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#1F3A5F').setFontColor('#ffffff');
-    sh.setFrozenRows(1);
-  }
-  return sh;
-}
-function findRow_(sh, matchFn) {
-  const v = sh.getDataRange().getValues();
-  for (let i = 1; i < v.length; i++) if (matchFn(v[i])) return i + 1;   // 1-based sheet row
-  return 0;
+  return s;
 }
 
-function ping_() {
-  const ss = register_();
-  return { ok: true, msg: 'Connected', sheet: ss.getUrl(), root: root_().getUrl() };
-}
-
-/* ---------- Quotation ---------- */
-function saveQuote_(p) {
-  if (!p.company) return { ok: false, error: 'Missing company name' };
-
-  // 1. customer folder on Drive
-  const root = root_();
-  const it = root.getFoldersByName(p.company);
-  const folder = it.hasNext() ? it.next() : root.createFolder(p.company);
-
-  // 2. the quotation document (formatted HTML — open & print to PDF)
-  const fname = (p.quoteNo || 'quote').replace(/\\//g, '-') + (p.rev ? '_REV' + p.rev : '') + '.html';
-  const old = folder.getFilesByName(fname);
-  while (old.hasNext()) old.next().setTrashed(true);
-  const f = folder.createFile(Utilities.newBlob(p.html || '', 'text/html', fname));
-
-  // 3. photos & documents
-  (p.photos || []).forEach(function (ph) {
-    folder.createFile(Utilities.newBlob(Utilities.base64Decode(ph.data.split(',').pop()), 'image/jpeg', ph.name));
-  });
-  (p.docs || []).forEach(function (d) {
-    const parts = (d.data || '').split(',');
-    const mime = (parts[0].match(/data:(.*?);/) || [,'application/octet-stream'])[1];
-    folder.createFile(Utilities.newBlob(Utilities.base64Decode(parts.pop()), mime, d.name));
-  });
-
-  // 4. sales register — Quotations sheet (upsert by quote no + rev)
-  const ss = register_();
-  const qsh = sheet_(ss, 'Quotations',
-    ['Date','Quote No','Rev','Company','Contact','Phone','Email','Site','Status','Net','GST','Total','Coordinator','Commissioned','Drive Folder','Document']);
-  const qrow = findRow_(qsh, function (r) { return r[1] === p.quoteNo && String(r[2]) === String(p.rev); });
-  const qvals = [p.date, p.quoteNo, p.rev, p.company, p.contact || '', p.phone || '', p.email || '',
-    p.site || '', p.status || '', p.net || 0, p.gstAmt || 0, p.total || 0, p.coordinator || '',
-    p.commissioned || '', folder.getUrl(), f.getUrl()];
-  if (qrow) qsh.getRange(qrow, 1, 1, qvals.length).setValues([qvals]); else qsh.appendRow(qvals);
-
-  // 5. Items sheet — replace all rows of this quote
-  const ish = sheet_(ss, 'Items', ['Quote No','Category','Description','Qty','Unit','Rate','Amount']);
-  const iv = ish.getDataRange().getValues();
-  for (let i = iv.length - 1; i >= 1; i--) if (iv[i][0] === p.quoteNo) ish.deleteRow(i + 1);
-  (p.items || []).forEach(function (x) {
-    ish.appendRow([p.quoteNo, x.cat, x.desc, x.qty, x.unit, x.rate, x.amt]);
-  });
-
-  // 6. Warranty sheet — replace all rows of this quote
-  const wsh = sheet_(ss, 'Warranty', ['Quote No','Company','Category','From','Months','Valid Till','Till ISO']);
-  const wv = wsh.getDataRange().getValues();
-  for (let j = wv.length - 1; j >= 1; j--) if (wv[j][0] === p.quoteNo) wsh.deleteRow(j + 1);
-  (p.warranty || []).forEach(function (w) {
-    wsh.appendRow([p.quoteNo, p.company, w.cat, w.from, w.months, w.till, w.tillISO]);
-  });
-
-
-  // 7. Past Installations sheet — customers served earlier (brief, dates, locations)
-  if (p.past) {
-    const psh = sheet_(ss, 'Past Installations',
-      ['Entry No','Registered On','Customer','Location / Address','Site','Contact','Phone','Install Date','Commissioned','Brief','Work Dates & Locations','Blowers Installed','Hood Details','Fresh-Air Filter Places','Warranty Till','Drive Folder']);
-    const prow = findRow_(psh, function (r) { return r[0] === p.quoteNo; });
-    const wtill = (p.warranty || []).map(function (w) { return w.cat + ': ' + w.till; }).join(' | ');
-    const pvals = [p.quoteNo, p.date, p.company, p.address || '', p.site || '', p.contact || '', p.phone || '',
-      p.installDate || '', p.commissioned || '', p.pastBrief || '', p.workLog || '',
-      p.equipBlowers || '', p.equipHoods || '', p.equipFilters || '', wtill, folder.getUrl()];
-    if (prow) psh.getRange(prow, 1, 1, pvals.length).setValues([pvals]); else psh.appendRow(pvals);
+/* ---------------- util ---------------- */
+function upsert(sh, row, match){
+  var vals = sh.getDataRange().getValues();
+  for(var i=1;i<vals.length;i++){
+    if(match(vals[i])){ sh.getRange(i+1,1,1,row.length).setValues([row]); return; }
   }
-
-  // 8. Installations sheet — quotes marked "Installation Done"
-  if (p.status === 'Installation Done') {
-    const ish = sheet_(ss, 'Installations',
-      ['Quote No','Rev','Company','Site','Location / Address','Commissioned','Install Date','Total','Coordinator','Updated','Drive Folder']);
-    const irow = findRow_(ish, function (r) { return r[0] === p.quoteNo && String(r[1]) === String(p.rev); });
-    const ivals = [p.quoteNo, p.rev, p.company, p.site || '', p.address || '', p.commissioned || '',
-      p.installDate || '', p.total || 0, p.coordinator || '', new Date().toLocaleString('en-IN'), folder.getUrl()];
-    if (irow) ish.getRange(irow, 1, 1, ivals.length).setValues([ivals]); else ish.appendRow(ivals);
-  }
-
-  // 9. Record Data sheet — full record JSON so teammates can pull everything
-  if (p.record) {
-    const rsh = sheet_(ss, 'Record Data', ['Key','Updated','Record JSON']);
-    const key = p.quoteNo + '_' + p.rev;
-    const rrow = findRow_(rsh, function (r) { return r[0] === key; });
-    const rvals = [key, new Date().toISOString(), JSON.stringify(p.record)];
-    if (rrow) rsh.getRange(rrow, 1, 1, rvals.length).setValues([rvals]); else rsh.appendRow(rvals);
-  }
-
-  return { ok: true, folder: folder.getUrl(), pdf: f.getUrl(), sheet: ss.getUrl() };
-}
-
-/* ---------- Team pull: everything stored, for any engineer opening the app ---------- */
-function pull_() {
-  const ss = register_();
-  const out_ = { ok: true, records: [], tickets: [], sheet: ss.getUrl() };
-  const rsh = ss.getSheetByName('Record Data');
-  if (rsh) {
-    const v = rsh.getDataRange().getValues();
-    for (let i = 1; i < v.length; i++) if (v[i][2]) out_.records.push(v[i][2]);
-  }
-  const tsh = ss.getSheetByName('Ticket Data');
-  if (tsh) {
-    const tv = tsh.getDataRange().getValues();
-    for (let j = 1; j < tv.length; j++) if (tv[j][1]) out_.tickets.push(tv[j][1]);
-  }
-  return out_;
-}
-
-/* ---------- After-sales service tickets ---------- */
-function saveTicket_(p) {
-  const ss = register_();
-  const sh = sheet_(ss, 'Service Tickets',
-    ['Ticket No','Date','Company','Site','Contact','Phone','Category','Issue','Priority','Technician','Scheduled','Status','Resolution','Next Due','Closed']);
-  const row = findRow_(sh, function (r) { return r[0] === p.no; });
-  const vals = [p.no, p.created || '', p.company || '', p.site || '', p.contact || '', p.phone || '',
-    p.cat || '', p.issue || '', p.priority || '', p.tech || '', p.sched || '', p.status || '',
-    p.resolution || '', p.nextDue || '', p.closed || ''];
-  if (row) sh.getRange(row, 1, 1, vals.length).setValues([vals]); else sh.appendRow(vals);
-  if (p.full) {
-    const tsh = sheet_(ss, 'Ticket Data', ['Ticket No','Ticket JSON']);
-    const trow = findRow_(tsh, function (r) { return r[0] === p.no; });
-    const tvals = [p.no, JSON.stringify(p.full)];
-    if (trow) tsh.getRange(trow, 1, 1, tvals.length).setValues([tvals]); else tsh.appendRow(tvals);
-  }
-  return { ok: true, sheet: ss.getUrl() };
-}
-function deleteTicket_(p) {
-  const ss = register_();
-  const sh = ss.getSheetByName('Service Tickets');
-  if (sh) {
-    const row = findRow_(sh, function (r) { return r[0] === p.no; });
-    if (row) sh.deleteRow(row);
-  }
-  const tsh = ss.getSheetByName('Ticket Data');
-  if (tsh) {
-    const trow = findRow_(tsh, function (r) { return r[0] === p.no; });
-    if (trow) tsh.deleteRow(trow);
-  }
-  return { ok: true };
-}
-`;
+  sh.appendRow(row);
+}`;
 function downloadGAS(){
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([GAS_SOURCE],{type:'text/plain'}));
@@ -3059,6 +3214,7 @@ async function pullFromGoogle(show){
     (d.records||[]).forEach(j=>{
       try{
         const rec = normalise(typeof j==='string'?JSON.parse(j):j);
+        if(rec.meta && rec.meta.quoteNo) CLOUD_QUOTE_NOS.add(rec.meta.quoteNo);
         const i = RECORDS.findIndex(x=>x.id===rec.id || (x.meta.quoteNo===rec.meta.quoteNo && N(x.meta.rev)===N(rec.meta.rev)));
         if(i<0){ RECORDS.push(rec); nr++; }
         else if(String(rec._saved||'') >= String(RECORDS[i]._saved||'')){ RECORDS[i]=rec; nr++; }
@@ -3324,7 +3480,7 @@ function tok(str){
     '{GST}': g, '{GST_HALF}': (g/2 % 1 ? (g/2).toFixed(1) : g/2),
     '{VALIDITY}': N(S.meta.validity),
     '{WARRANTY}': N(S.rates.wBlower), '{WARRANTY_BLOWER}': N(S.rates.wBlower), '{WARRANTY_HOOD}': N(S.rates.wHood),
-    '{COMPANY}': S.cust.company || '—', '{SITE}': S.cust.site || '—',
+    '{COMPANY}': S.cust.company || '—', '{SITE}': S.cust.site || '—', '{POREF}': S.cust.poref || '—',
     '{START}': dmy(S.sch.start), '{END}': dmy(S.sch.end),
     '{COORDINATOR}': S.meta.coName || '—', '{PHONE}': S.meta.coPhone || '—',
     '{QUOTENO}': S.meta.quoteNo || '—'
@@ -4505,6 +4661,7 @@ function exportAll(){
   a.href=URL.createObjectURL(new Blob([JSON.stringify(dump)],{type:'application/json'}));
   a.download='MEGAHOODS_backup_'+new Date().toISOString().slice(0,10)+'.json';
   document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href); a.remove();},600);
+  stampExport();
   toast('Full backup downloaded — keep it safe. Restore it after any app update.');
 }
 async function importAll(input){
@@ -4808,6 +4965,7 @@ function vCust(){
       <div><label>Email</label>${bind('cust.email','email')}</div>
       <div><label>GSTIN</label>${bind('cust.gst')}</div>
       <div><label>Site location / project name</label>${bind('cust.site','text','placeholder="e.g. Aishwarya Resto Bar, Indiranagar"')}</div>
+      <div><label>Project ref (PO / enquiry / BOQ)</label>${bind('cust.poref','text','placeholder="e.g. Enquiry BOQ Sl. No. 14 to 17"')}</div>
       <div><label>Customer PO number <span style="font-weight:400;color:var(--steel-500)">(printed on the proforma)</span></label>${bind('meta.poNo','text','placeholder="e.g. PO/2026/45"')}</div>
     </div>
     <div class="grid g2" style="margin-top:12px">
@@ -5714,7 +5872,7 @@ function mvQuoteHTML(){
     <table class="mv-meta">
       <tr><td class="k">Company Name</td><td>${esc(S.cust.company||'—')}</td><td class="k">Project Name</td><td>${esc(S.cust.site||'—')}</td></tr>
       <tr><td class="k">Contact Person</td><td>${esc(S.cust.name||'—')}</td><td class="k">Site Address</td><td>${esc((S.cust.address||'').replace(/\n/g,', ')||'—')}</td></tr>
-      <tr><td class="k">Phone</td><td>${esc(S.cust.phone||'—')}</td><td class="k">Project Ref</td><td>${esc(S.cust.site||'—')}</td></tr>
+      <tr><td class="k">Phone</td><td>${esc(S.cust.phone||'—')}</td><td class="k">Project Ref</td><td>${esc(S.cust.poref||'—')}</td></tr>
       <tr><td class="k">Email</td><td>${esc(S.cust.email||'—')}</td><td class="k">Prepared By</td><td>${esc(S.meta.coName||P.signName)}</td></tr>
       <tr><td class="k">${DOC_MODE==='proforma'?'Proforma No':'Ref No'}</td><td>${esc(DOC_MODE==='proforma'?proformaNo():S.meta.quoteNo)}</td><td class="k">${DOC_MODE==='proforma'?'Date':'Date &nbsp;·&nbsp; Valid'}</td><td>${DOC_MODE==='proforma'?dmy(S.meta.date):dmy(S.meta.date)+' &nbsp;·&nbsp; '+S.meta.validity+' days (till '+val+')'}</td></tr>
       ${S.meta.poNo?`<tr><td class="k">Customer PO No</td><td>${esc(S.meta.poNo)}</td><td class="k">${DOC_MODE==='proforma'?'PO Date':'Against PO'}</td><td>${dmy(S.meta.date)}</td></tr>`:''}
@@ -5806,7 +5964,7 @@ function mvExcel(XLSX, M, S, PROFILE){
   const meta=[
     ['Company Name',S.cust.company,'Project Name',S.cust.site],
     ['Contact Person',S.cust.name,'Site Address',(S.cust.address||'').replace(/\n/g,', ')],
-    ['Phone',S.cust.phone,'Project Ref',S.cust.site],
+    ['Phone',S.cust.phone,'Project Ref',S.cust.poref],
     ['Email',S.cust.email,'Prepared By',S.meta.coName||P.signName],
     ['Ref No',DOC_MODE==='proforma'?proformaNo():S.meta.quoteNo,'Date',`${S.meta.date}  ·  Valid ${S.meta.validity} days`],
   ];
@@ -5970,6 +6128,13 @@ table.mv-sign td{width:50%;vertical-align:top;padding:6px 8px}
 table.mv-sign .sig{height:40px}
 table.mv-sign .sl{border-top:1px solid #333;padding-top:3px;font-size:8.5px;color:#555}
 .mv-foot{text-align:center;font-size:9px;color:#666;font-style:italic;margin-top:12px;border-top:2px solid #1F3A5F;padding-top:6px}
+@media print{
+  body{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  table{page-break-inside:auto}
+  tr, .mv-bar, .q-bar, .mv-box, .q-box, .mv-words, .q-words, .mv-bank, .mv-sign{page-break-inside:avoid}
+  .mv-sys td, .mv-ch td, .q-tbl th{break-after:avoid}
+  .mv-doc, .q-doc{zoom:1 !important}
+}
 `;
 
 function quoteHTML(){
@@ -6479,8 +6644,9 @@ async function saveQuote(){
     }catch(e){ toast('Saved locally. Drive upload failed: ' + e.message); }
   }
 }
-function newQuote(){
+async function newQuote(){
   if(!confirm('Start a new blank quotation? Save the current one first if you need it.')) return;
+  await refreshCloudQuoteNos();   // make sure no other device has taken today's numbers
   const keep = {coName:S.meta.coName, coPhone:S.meta.coPhone, coEmail:S.meta.coEmail, rates:{...S.rates}};
   S = blank();
   EDITED_HTML = null; EDITED_SIG = '';
@@ -7089,7 +7255,7 @@ function clipInit() {
   clipTrackEyes();
   var btn = clipEl('clipBtn');
   if (btn) btn.addEventListener('mouseenter', function(){ btn.classList.remove('dozing'); });
-  setTimeout(clipGreet, 700);
+  if (!document.hidden) setTimeout(clipGreet, 700);
 }
 
 /* ---------- Expressions ---------- */
@@ -7631,6 +7797,7 @@ function exportXLSX(){
   if(S.terms.note) tcs.push(['', 'Special Note', tok(S.terms.note)]);
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(tcs), 'Terms');
   XLSX.writeFile(wb, `${S.meta.quoteNo.replace(/\//g,'-')}_${safeName(S.cust.company)}.xlsx`);
+  stampExport();
   toast('Excel exported.');
 }
 function exportJSON(){
@@ -7638,7 +7805,7 @@ function exportJSON(){
   const a=document.createElement('a');
   a.href=URL.createObjectURL(blob);
   a.download=`MEGAHOODS_backup_${new Date().toISOString().slice(0,10)}.json`;
-  a.click(); toast('Backup downloaded.');
+  a.click(); stampExport(); toast('Backup downloaded.');
 }
 function importJSON(inp){
   const f=inp.files[0]; if(!f) return;
@@ -7656,6 +7823,17 @@ function importJSON(inp){
     }catch(err){ toast('That file could not be read.'); }
   };
   r.readAsText(f);
+}
+
+/* ---------- Backup reminder ---------- */
+function stampExport(){ try{ localStorage.setItem('mh_last_export', String(Date.now())); }catch(e){} }
+function backupNag(){
+  try{
+    const last = parseInt(localStorage.getItem('mh_last_export')||'0',10);
+    if(Date.now()-last <= 7*24*3600*1000) return;
+    const ago = last ? Math.floor((Date.now()-last)/864e5)+' days ago' : 'over a week ago (never exported on this device)';
+    toast('Backup reminder: last export was '+ago+' — Settings → Backup & restore → Export all.');
+  }catch(e){}
 }
 
 /* ---------- BOOT ---------- */
@@ -7699,11 +7877,20 @@ document.getElementById('intToggle').onclick = function(){
   migrate();                       // repair + folder-link anything from an older version
   await saveAll();
   S.meta.quoteNo = nextQuoteNo();  // no collision with a number already used today
+  refreshCloudQuoteNos();          // ...or on any other device
   TAB = FOLDERS.length ? 'folders' : 'setup';
   render();
   checkLock();
   setTimeout(()=>{ autoPull(true); }, 900);                 // pull everything on startup — no passkey needed
-  setTimeout(function(){ if (typeof clipInit === 'function') clipInit(); }, 400);
+  setTimeout(backupNag, 2500);                              // nudge if the last export is over a week old
+  /* Mascot boots only when the browser is idle — it never competes with app startup. */
+  var clipBoot = function(){ if (typeof clipInit === 'function'){ try{ clipInit(); }catch(e){} } };
+  if ('requestIdleCallback' in window){
+    if (document.readyState === 'complete') requestIdleCallback(clipBoot, {timeout:3000});
+    else window.addEventListener('load', function(){ requestIdleCallback(clipBoot, {timeout:3000}); });
+  } else {
+    window.addEventListener('load', function(){ setTimeout(clipBoot, 1200); });
+  }
   setInterval(function(){ if(!document.hidden) autoPull(); }, 2*60*1000);          // keep every device fresh
   document.addEventListener('visibilitychange', function(){ if(!document.hidden) autoPull(); });
   window.addEventListener('focus', function(){ autoPull(); });
